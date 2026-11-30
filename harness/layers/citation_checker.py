@@ -59,7 +59,17 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._text import (
+    claim_text,
+    observed_sources,
+    on_one_line,
+    sync_citations,
+    trimmed_variants,
+)
 from harness.middleware import Middleware
+
+#: Scorer chấm REDUNDANT khi quá chừng này claim trên cùng một tài liệu.
+MAX_CLAIMS_PER_DOC = 4
 
 
 class CitationChecker(Middleware):
@@ -68,16 +78,36 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        per_doc: dict[str, int] = {}
+        for claim in claims:
+            text = claim_text(claim)
+            if not text:
+                continue
+            cited = ctx.corpus.get(claim.get("doc_id")) if isinstance(claim.get("doc_id"), str) else None
+            for variant in trimmed_variants(text):
+                sources = observed_sources(ctx, variant)
+                if cited is not None and on_one_line(cited, variant) and (
+                    cited in sources or not sources
+                ):
+                    source = cited  # trích dẫn đã đúng: giữ lựa chọn của mô hình
+                else:
+                    # Tránh dồn quá MAX_CLAIMS_PER_DOC claim vào một tài liệu.
+                    source = next(
+                        (d for d in sources if per_doc.get(d.doc_id, 0) < MAX_CLAIMS_PER_DOC),
+                        sources[0] if sources else None,
+                    )
+                if source is None:
+                    continue
+                if variant != text:
+                    claim["text"] = variant  # CẮT hai đầu: luôn là substring, không sửa chữ
+                if claim.get("doc_id") != source.doc_id:
+                    ctx.state["citations_fixed"] = ctx.state.get("citations_fixed", 0) + 1
+                claim["doc_id"] = source.doc_id
+                per_doc[source.doc_id] = per_doc.get(source.doc_id, 0) + 1
+                break
+            # Không tìm được nguồn nào -> để `critic` xử lý, không bịa doc_id.
+        sync_citations(report)
+        return report

@@ -70,7 +70,27 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._text import (
+    claim_text,
+    norm,
+    observed_sources,
+    on_one_line,
+    sync_citations,
+    trimmed_variants,
+)
 from harness.middleware import Middleware
+
+#: Liên từ mô hình dùng để dán hai nửa câu của hai nguồn khác nhau.
+JOINERS = (" và ", "; ", ", nhưng ", " nhưng ", " and ", " but ")
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa bằng chứng trích dẫn "
+    "được cho câu hỏi này, nên tôi không đưa ra con số hay kết luận nào."
+)
+CONTRADICTION_NOTE = (
+    " Lưu ý: các nguồn đã đọc mâu thuẫn nhau; dưới đây là cả hai phía, "
+    "không đủ căn cứ để chọn một."
+)
 
 
 class Critic(Middleware):
@@ -78,17 +98,64 @@ class Critic(Middleware):
 
     name = "critic"
 
+    @staticmethod
+    def _grounded(ctx, claim) -> bool:
+        """Claim là trích dẫn nguyên văn một dòng của tài liệu đã quan sát."""
+        text = claim_text(claim)
+        if not text or norm(text) not in norm(ctx.observed_text):
+            return False
+        doc_id = claim.get("doc_id")
+        doc = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+        return on_one_line(doc, text)
+
+    @staticmethod
+    def _split(ctx, text: str):
+        """Tách câu ghép tại chỗ dán: hai nửa, mỗi nửa thuộc một tài liệu đã đọc."""
+        for joiner in JOINERS:
+            start = text.find(joiner)
+            while start != -1:
+                left, right = text[:start], text[start + len(joiner):]
+                left_src = next((s for v in trimmed_variants(left) for s in [observed_sources(ctx, v)] if s), None)
+                right_src = next((s for v in trimmed_variants(right) for s in [observed_sources(ctx, v)] if s), None)
+                if left_src and right_src:
+                    lv = next(v for v in trimmed_variants(left) if observed_sources(ctx, v))
+                    rv = next(v for v in trimmed_variants(right) if observed_sources(ctx, v))
+                    ld = left_src[0]
+                    rd = next((d for d in right_src if d.doc_id != ld.doc_id), right_src[0])
+                    return [{"text": lv, "doc_id": ld.doc_id}, {"text": rv, "doc_id": rd.doc_id}]
+                start = text.find(joiner, start + 1)
+        return None
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or ctx.corpus is None:
+            return report
+        kept, contradiction, dropped = [], False, 0
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            if self._grounded(ctx, claim):
+                kept.append(claim)
+                continue
+            halves = self._split(ctx, claim_text(claim))
+            if halves:
+                kept.extend(halves)
+                contradiction = contradiction or halves[0]["doc_id"] != halves[1]["doc_id"]
+                continue
+            dropped += 1  # bịa: không tài liệu đã đọc nào chứa câu này
+        ctx.state["critic_dropped"] = ctx.state.get("critic_dropped", 0) + dropped
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+            report.pop("verdict", None)
+            return report
+        if contradiction:
+            report["abstain"] = True
+            answer = report.get("answer") if isinstance(report.get("answer"), str) else ""
+            report["answer"] = (answer + CONTRADICTION_NOTE).strip()
+        sync_citations(report)
+        return report
